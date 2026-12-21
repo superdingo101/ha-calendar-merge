@@ -8,8 +8,13 @@ CONF_DEFAULT_CALENDAR = "default_calendar"
 
 PLATFORMS = ["calendar"]
 
-# How far ahead to look when determining the "current/next" event for entity state
-LOOKAHEAD_HOURS = 24
+# How far ahead to look when determining the "current/next" event for entity state.
+# The windows are searched in order until one contains an event: the short first
+# window keeps the regular update cheap, the longer ones make sure an event that is
+# more than a day away is still reported as the next event (CalendarEntity.event is
+# the current *or next upcoming* event; without it the state has no message,
+# start_time, ... attributes).
+LOOKAHEAD_WINDOWS_HOURS = (24, 24 * 31, 24 * 366)
 
 # Sentinel prefix written into event descriptions to track source calendars.
 # Stored as an HTML comment so most calendar UIs hide it automatically.

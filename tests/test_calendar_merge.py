@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from enum import IntFlag
 import importlib.util
 from itertools import combinations
@@ -1026,3 +1026,85 @@ def test_delete_reports_capability_and_runtime_errors(calendar_module):
     message = str(exc.value)
     assert "does not support deleting events" in message
     assert "boom-delete" in message
+
+
+class WindowedSourceCalendar(FakeSourceCalendar):
+    """Source that only returns events overlapping the requested window, like real calendars."""
+
+    def __init__(self, events: list[CalendarEvent]) -> None:
+        super().__init__(events, CalendarEntityFeature(0))
+        self.windows: list[tuple[datetime, datetime]] = []
+
+    async def async_get_events(
+        self, hass: Any, start_date: datetime, end_date: datetime
+    ) -> list[CalendarEvent]:
+        self.windows.append((start_date, end_date))
+        return [
+            ev
+            for ev in self._events
+            if _as_dt(ev.end) > start_date and _as_dt(ev.start) < end_date
+        ]
+
+
+def _as_dt(value: datetime | date) -> datetime:
+    if isinstance(value, datetime):
+        return value
+    return datetime(value.year, value.month, value.day, tzinfo=timezone.utc)
+
+
+def _merged_with(calendar_module, events: list[CalendarEvent]):
+    source = WindowedSourceCalendar(events)
+    hass = HomeAssistant()
+    hass.data[calendar_module.CALENDAR_DOMAIN] = FakeCalendarComponent(
+        {"calendar.waste": source}
+    )
+    merged = calendar_module.MergedCalendarEntity(
+        hass, "entry-1", "Merged", ["calendar.waste"], None
+    )
+    return merged, source
+
+
+def test_update_finds_next_event_more_than_a_day_ahead(calendar_module):
+    # now = 2024-01-01 08:00 UTC; next event is an all-day event three days later
+    merged, source = _merged_with(
+        calendar_module,
+        [CalendarEvent(summary="Paper", start=date(2024, 1, 4), end=date(2024, 1, 5))],
+    )
+
+    _run(merged.async_update())
+
+    assert merged.event is not None
+    assert merged.event.summary == "Paper"
+    # first the cheap 24 h window, then the longer one that contains the event
+    assert [end - start for start, end in source.windows][:2] == [
+        timedelta(hours=24),
+        timedelta(days=31),
+    ]
+    assert len(source.windows) == 2
+
+
+def test_update_uses_first_window_when_event_is_today(calendar_module):
+    merged, source = _merged_with(
+        calendar_module,
+        [
+            CalendarEvent(
+                summary="Meeting",
+                start=datetime(2024, 1, 1, 10, 0, tzinfo=timezone.utc),
+                end=datetime(2024, 1, 1, 11, 0, tzinfo=timezone.utc),
+            )
+        ],
+    )
+
+    _run(merged.async_update())
+
+    assert merged.event.summary == "Meeting"
+    assert len(source.windows) == 1
+
+
+def test_update_without_any_event_clears_event(calendar_module):
+    merged, source = _merged_with(calendar_module, [])
+
+    _run(merged.async_update())
+
+    assert merged.event is None
+    assert len(source.windows) == 3

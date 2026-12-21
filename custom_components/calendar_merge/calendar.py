@@ -22,7 +22,7 @@ from .const import (
     CONF_DEFAULT_CALENDAR,
     CONF_SOURCE_CALENDARS,
     DOMAIN,
-    LOOKAHEAD_HOURS,
+    LOOKAHEAD_WINDOWS_HOURS,
     MERGE_BLOCK_SENTINEL,
 )
 
@@ -314,14 +314,15 @@ class MergedCalendarEntity(CalendarEntity):
 
     async def async_update(self) -> None:
         now = dt_util.now()
-        end = now + timedelta(hours=LOOKAHEAD_HOURS)
-        events, source_map = await self._fetch_and_merge(now, end)
-        self._source_map = source_map
         self._event = None
-        for ev in sorted(events, key=lambda e: _to_datetime(e.start)):
-            if _to_datetime(ev.end) > now:
-                self._event = ev
-                break
+        for hours in LOOKAHEAD_WINDOWS_HOURS:
+            end = now + timedelta(hours=hours)
+            events, source_map = await self._fetch_and_merge(now, end)
+            self._source_map = source_map
+            for ev in sorted(events, key=lambda e: _to_datetime(e.start)):
+                if _to_datetime(ev.end) > now:
+                    self._event = ev
+                    return
 
     # ------------------------------------------------------------------
     # Write interface
