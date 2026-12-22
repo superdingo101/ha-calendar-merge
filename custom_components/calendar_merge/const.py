@@ -16,6 +16,13 @@ PLATFORMS = ["calendar"]
 # start_time, ... attributes).
 LOOKAHEAD_WINDOWS_HOURS = (24, 24 * 31, 24 * 366)
 
+# The first window is fetched on every update. The result of the longer windows (the
+# next event further away, or that there is none) is reused for this long before the
+# source calendars are queried with the long windows again, so an empty calendar or a
+# distant next event does not cost three queries per source on every poll. Creating,
+# updating or deleting an event through this entity always runs the long search again.
+WIDE_LOOKAHEAD_REFRESH_HOURS = 6
+
 # Sentinel prefix written into event descriptions to track source calendars.
 # Stored as an HTML comment so most calendar UIs hide it automatically.
 SOURCES_SENTINEL = "<!-- cm-sources:"

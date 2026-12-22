@@ -1107,6 +1107,10 @@ def _merged_with(calendar_module, events: list[CalendarEvent]):
     return _merged(calendar_module, {"calendar.waste": source}), source
 
 
+def _set_now(monkeypatch, calendar_module, now: datetime) -> None:
+    monkeypatch.setattr(calendar_module.dt_util, "now", lambda: now)
+
+
 def test_update_finds_next_event_more_than_a_day_ahead(calendar_module):
     # next event is an all-day event three days later
     merged, source = _merged_with(
@@ -1148,6 +1152,66 @@ def test_update_without_any_event_clears_event(calendar_module):
 
     assert merged.event is None
     assert len(source.windows) == 3
+
+
+def test_long_windows_are_cached_between_polls(calendar_module, monkeypatch):
+    merged, source = _merged_with(
+        calendar_module,
+        [CalendarEvent(summary="Paper", start=date(2024, 1, 4), end=date(2024, 1, 5), uid="p")],
+    )
+    _run(merged.async_update())
+    source.windows.clear()
+
+    # 15 minutes later: only the first window is fetched, the far event is reused
+    _set_now(monkeypatch, calendar_module, NOW + timedelta(minutes=15))
+    _run(merged.async_update())
+    assert _window_lengths(source) == [timedelta(hours=24)]
+    assert merged.event.summary == "Paper"
+    # the far event stays resolvable for writes
+    assert merged._resolve_sources_for_uid("p") == ["calendar.waste"]
+
+    # after WIDE_LOOKAHEAD_REFRESH_HOURS the long windows are fetched again
+    source.windows.clear()
+    _set_now(
+        monkeypatch,
+        calendar_module,
+        NOW + timedelta(hours=calendar_module.WIDE_LOOKAHEAD_REFRESH_HOURS),
+    )
+    _run(merged.async_update())
+    assert _window_lengths(source) == [timedelta(hours=24), timedelta(days=31)]
+
+
+def test_empty_calendar_queries_long_windows_only_after_refresh_interval(
+    calendar_module, monkeypatch
+):
+    merged, source = _merged_with(calendar_module, [])
+    _run(merged.async_update())
+    assert len(source.windows) == 3
+
+    source.windows.clear()
+    _set_now(monkeypatch, calendar_module, NOW + timedelta(hours=1))
+    _run(merged.async_update())
+    assert _window_lengths(source) == [timedelta(hours=24)]
+    assert merged.event is None
+
+
+def test_write_refreshes_long_windows_immediately(calendar_module):
+    merged, source = _merged_with(
+        calendar_module,
+        [
+            CalendarEvent(summary="Paper", start=date(2024, 1, 4), end=date(2024, 1, 5), uid="p"),
+            CalendarEvent(summary="Bio", start=date(2024, 1, 8), end=date(2024, 1, 9), uid="b"),
+        ],
+    )
+    _run(merged.async_update())
+    assert merged.event.summary == "Paper"
+    source.windows.clear()
+
+    _run(merged.async_delete_event("p"))
+
+    # the cache is not used after a write: the long windows are fetched again
+    assert _window_lengths(source) == [timedelta(hours=24), timedelta(days=31)]
+    assert merged.event.summary == "Bio"
 
 
 def test_poll_overlapping_delete_does_not_publish_stale_event(calendar_module):
