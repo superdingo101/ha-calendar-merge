@@ -1028,22 +1028,60 @@ def test_delete_reports_capability_and_runtime_errors(calendar_module):
     assert "boom-delete" in message
 
 
-class WindowedSourceCalendar(FakeSourceCalendar):
-    """Source that only returns events overlapping the requested window, like real calendars."""
 
-    def __init__(self, events: list[CalendarEvent]) -> None:
-        super().__init__(events, CalendarEntityFeature(0))
+# ---------------------------------------------------------------------------
+# Next event (entity state) beyond the first lookahead window
+# ---------------------------------------------------------------------------
+
+NOW = datetime(2024, 1, 1, 8, 0, 0, tzinfo=timezone.utc)  # dt_util.now() in the fixture
+FULL_FEATURES = (
+    CalendarEntityFeature.CREATE_EVENT
+    | CalendarEntityFeature.UPDATE_EVENT
+    | CalendarEntityFeature.DELETE_EVENT
+)
+
+
+class WindowedSourceCalendar(FakeSourceCalendar):
+    """Source that only returns events overlapping the requested window, like real calendars.
+
+    It records the requested windows, can fail, and can hold one fetch until released
+    (to interleave a poll with a write). Deleting removes the event.
+    """
+
+    def __init__(self, events: list[CalendarEvent], should_raise: bool = False) -> None:
+        super().__init__(list(events), FULL_FEATURES)
+        self.should_raise = should_raise
         self.windows: list[tuple[datetime, datetime]] = []
+        self.hold_next_fetch = False
+        self.fetch_started: asyncio.Event | None = None
+        self.release: asyncio.Event | None = None
 
     async def async_get_events(
         self, hass: Any, start_date: datetime, end_date: datetime
     ) -> list[CalendarEvent]:
         self.windows.append((start_date, end_date))
-        return [
+        if self.should_raise:
+            raise RuntimeError("source unavailable")
+        # read the calendar first, like a remote calendar answering before a write
+        snapshot = [
             ev
             for ev in self._events
             if _as_dt(ev.end) > start_date and _as_dt(ev.start) < end_date
         ]
+        if self.hold_next_fetch:
+            self.hold_next_fetch = False
+            self.fetch_started.set()
+            await self.release.wait()
+        return snapshot
+
+    async def async_delete_event(
+        self,
+        uid: str,
+        recurrence_id: str | None = None,
+        recurrence_range: str | None = None,
+    ) -> None:
+        await super().async_delete_event(uid, recurrence_id, recurrence_range)
+        self._events = [ev for ev in self._events if ev.uid != uid]
 
 
 def _as_dt(value: datetime | date) -> datetime:
@@ -1052,20 +1090,25 @@ def _as_dt(value: datetime | date) -> datetime:
     return datetime(value.year, value.month, value.day, tzinfo=timezone.utc)
 
 
+def _window_lengths(source: WindowedSourceCalendar) -> list[timedelta]:
+    return [end - start for start, end in source.windows]
+
+
+def _merged(calendar_module, sources: dict[str, CalendarEntity]):
+    hass = HomeAssistant()
+    hass.data[calendar_module.CALENDAR_DOMAIN] = FakeCalendarComponent(sources)
+    return calendar_module.MergedCalendarEntity(
+        hass, "entry-1", "Merged", list(sources), None
+    )
+
+
 def _merged_with(calendar_module, events: list[CalendarEvent]):
     source = WindowedSourceCalendar(events)
-    hass = HomeAssistant()
-    hass.data[calendar_module.CALENDAR_DOMAIN] = FakeCalendarComponent(
-        {"calendar.waste": source}
-    )
-    merged = calendar_module.MergedCalendarEntity(
-        hass, "entry-1", "Merged", ["calendar.waste"], None
-    )
-    return merged, source
+    return _merged(calendar_module, {"calendar.waste": source}), source
 
 
 def test_update_finds_next_event_more_than_a_day_ahead(calendar_module):
-    # now = 2024-01-01 08:00 UTC; next event is an all-day event three days later
+    # next event is an all-day event three days later
     merged, source = _merged_with(
         calendar_module,
         [CalendarEvent(summary="Paper", start=date(2024, 1, 4), end=date(2024, 1, 5))],
@@ -1076,11 +1119,7 @@ def test_update_finds_next_event_more_than_a_day_ahead(calendar_module):
     assert merged.event is not None
     assert merged.event.summary == "Paper"
     # first the cheap 24 h window, then the longer one that contains the event
-    assert [end - start for start, end in source.windows][:2] == [
-        timedelta(hours=24),
-        timedelta(days=31),
-    ]
-    assert len(source.windows) == 2
+    assert _window_lengths(source) == [timedelta(hours=24), timedelta(days=31)]
 
 
 def test_update_uses_first_window_when_event_is_today(calendar_module):
@@ -1098,13 +1137,79 @@ def test_update_uses_first_window_when_event_is_today(calendar_module):
     _run(merged.async_update())
 
     assert merged.event.summary == "Meeting"
-    assert len(source.windows) == 1
+    assert _window_lengths(source) == [timedelta(hours=24)]
 
 
 def test_update_without_any_event_clears_event(calendar_module):
     merged, source = _merged_with(calendar_module, [])
+    merged._event = CalendarEvent(summary="old", start=NOW, end=NOW)
 
     _run(merged.async_update())
 
     assert merged.event is None
     assert len(source.windows) == 3
+
+
+def test_poll_overlapping_delete_does_not_publish_stale_event(calendar_module):
+    """A poll that read the calendar before a delete must not restore the deleted event."""
+    event = CalendarEvent(
+        summary="Meeting",
+        start=datetime(2024, 1, 1, 10, 0, tzinfo=timezone.utc),
+        end=datetime(2024, 1, 1, 11, 0, tzinfo=timezone.utc),
+        uid="m",
+    )
+    merged, source = _merged_with(calendar_module, [event])
+    _run(merged.async_update())
+    assert merged.event.summary == "Meeting"
+
+    async def scenario() -> None:
+        source.fetch_started = asyncio.Event()
+        source.release = asyncio.Event()
+        source.hold_next_fetch = True
+        poll = asyncio.create_task(merged.async_update())  # reads [Meeting], then waits
+        await source.fetch_started.wait()
+        await merged.async_delete_event("m")  # refresh finishes: no event left
+        assert merged.event is None
+        source.release.set()
+        await poll  # the older poll finishes last
+
+    _run(scenario())
+
+    assert merged.event is None
+    assert merged._resolve_sources_for_uid("m") == []
+    assert merged.extra_state_attributes["last_fetch_stats"] == {"calendar.waste": 0}
+
+
+def test_older_refresh_finishing_first_is_still_superseded(calendar_module):
+    """When the newer refresh finishes after the older one, the newer result wins."""
+    meeting = CalendarEvent(
+        summary="Meeting",
+        start=datetime(2024, 1, 1, 10, 0, tzinfo=timezone.utc),
+        end=datetime(2024, 1, 1, 11, 0, tzinfo=timezone.utc),
+        uid="m",
+    )
+    merged, source = _merged_with(calendar_module, [meeting])
+
+    async def scenario() -> None:
+        source.fetch_started = asyncio.Event()
+        source.release = asyncio.Event()
+        source.hold_next_fetch = True
+        newer_done = asyncio.Event()
+
+        async def newer() -> None:
+            await source.fetch_started.wait()
+            source._events = []  # the event disappears before the newer refresh reads
+            await merged.async_update()
+            newer_done.set()
+
+        older = asyncio.create_task(merged.async_update())  # holds with [Meeting]
+        task = asyncio.create_task(newer())
+        await newer_done.wait()
+        assert merged.event is None
+        source.release.set()
+        await older
+        await task
+
+    _run(scenario())
+
+    assert merged.event is None

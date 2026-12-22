@@ -279,6 +279,10 @@ class MergedCalendarEntity(CalendarEntity):
         self._source_map: dict[str, list[str]] = {}
         # entity_id → event count or error string; updated on every fetch
         self._fetch_stats: dict[str, int | str] = {}
+        # Incremented by every refresh; only the newest refresh publishes its result,
+        # so an older, slower refresh (e.g. a poll overlapping a write) cannot
+        # overwrite a newer one with stale data.
+        self._refresh_generation = 0
 
     # ------------------------------------------------------------------
     # Read interface
@@ -308,21 +312,62 @@ class MergedCalendarEntity(CalendarEntity):
         start_date: datetime,
         end_date: datetime,
     ) -> list[CalendarEvent]:
-        events, source_map = await self._fetch_and_merge(start_date, end_date)
+        events, source_map, fetch_stats = await self._fetch_and_merge(
+            start_date, end_date
+        )
         self._source_map = source_map
+        self._fetch_stats = fetch_stats
         return events
 
     async def async_update(self) -> None:
+        await self._async_refresh()
+
+    async def _async_refresh(self) -> None:
+        """
+        Determine the current/next event and publish it with the source map.
+
+        The lookahead windows are searched in order. The result is published only
+        if no newer refresh started in the meantime.
+        """
+        self._refresh_generation += 1
+        generation = self._refresh_generation
         now = dt_util.now()
-        self._event = None
-        for hours in LOOKAHEAD_WINDOWS_HOURS:
-            end = now + timedelta(hours=hours)
-            events, source_map = await self._fetch_and_merge(now, end)
-            self._source_map = source_map
+
+        next_event, source_map, fetch_stats = await self._async_find_next_event(
+            now, LOOKAHEAD_WINDOWS_HOURS
+        )
+
+        if generation != self._refresh_generation:
+            _LOGGER.debug(
+                "Calendar Merge (%s): discarding the result of an outdated refresh",
+                self._attr_name,
+            )
+            return
+
+        self._event = next_event
+        self._source_map = source_map
+        self._fetch_stats = fetch_stats
+
+    async def _async_find_next_event(
+        self,
+        now: datetime,
+        windows_hours: tuple[int, ...],
+    ) -> tuple[CalendarEvent | None, dict[str, list[str]], dict[str, int | str]]:
+        """
+        Search the windows in order and return the first upcoming event.
+
+        Returns (event or None, source_map, fetch_stats) of the last fetched window.
+        """
+        source_map: dict[str, list[str]] = {}
+        fetch_stats: dict[str, int | str] = {}
+        for hours in windows_hours:
+            events, source_map, fetch_stats = await self._fetch_and_merge(
+                now, now + timedelta(hours=hours)
+            )
             for ev in sorted(events, key=lambda e: _to_datetime(e.start)):
                 if _to_datetime(ev.end) > now:
-                    self._event = ev
-                    return
+                    return ev, source_map, fetch_stats
+        return None, source_map, fetch_stats
 
     # ------------------------------------------------------------------
     # Write interface
@@ -361,7 +406,7 @@ class MergedCalendarEntity(CalendarEntity):
         )
         await entity.async_create_event(**kwargs)
         await self._async_refresh_default_calendar_after_create(entity)
-        await self.async_update()
+        await self._async_refresh()
 
         created_event = _calendar_event_from_create_kwargs(kwargs)
         if created_event is not None:
@@ -425,7 +470,7 @@ class MergedCalendarEntity(CalendarEntity):
                 + "\n".join(f"  • {e}" for e in errors)
             )
 
-        await self.async_update()
+        await self._async_refresh()
 
     async def async_delete_event(
         self,
@@ -469,7 +514,7 @@ class MergedCalendarEntity(CalendarEntity):
                 + "\n".join(f"  • {e}" for e in errors)
             )
 
-        await self.async_update()
+        await self._async_refresh()
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -616,12 +661,13 @@ class MergedCalendarEntity(CalendarEntity):
         self,
         start_date: datetime,
         end_date: datetime,
-    ) -> tuple[list[CalendarEvent], dict[str, list[str]]]:
+    ) -> tuple[list[CalendarEvent], dict[str, list[str]], dict[str, int | str]]:
         """
         Fetch events from all source calendars and apply deduplication.
 
-        Returns (merged_event_list, source_map).
-        source_map maps dedup_key → [source_entity_ids].
+        Returns (merged_event_list, source_map, fetch_stats).
+        source_map maps dedup_key → [source_entity_ids]; fetch_stats maps
+        entity_id → event count or error string. The caller publishes them.
         """
         seen: dict[str, tuple[CalendarEvent, list[str], set[str]]] = {}
         # Track per-source stats for diagnostics
@@ -680,16 +726,13 @@ class MergedCalendarEntity(CalendarEntity):
 
         merged_events.sort(key=lambda e: _to_datetime(e.start))
 
-        # Persist stats so they appear as entity attributes
-        self._fetch_stats = fetch_stats
-
         _LOGGER.debug(
             "Calendar Merge (%s): merged to %d event(s). Per-source: %s",
             self._attr_name,
             len(merged_events),
             fetch_stats,
         )
-        return merged_events, source_map
+        return merged_events, source_map, fetch_stats
 
     def _resolve_entity(self, entity_id: str) -> "CalendarEntity | None":
         """
