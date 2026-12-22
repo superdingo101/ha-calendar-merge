@@ -1053,6 +1053,8 @@ class WindowedSourceCalendar(FakeSourceCalendar):
         self.should_raise = should_raise
         self.windows: list[tuple[datetime, datetime]] = []
         self.hold_next_fetch = False
+        # hold the next fetch of exactly this window length (e.g. the 31-day window)
+        self.hold_window: timedelta | None = None
         self.fetch_started: asyncio.Event | None = None
         self.release: asyncio.Event | None = None
 
@@ -1068,10 +1070,16 @@ class WindowedSourceCalendar(FakeSourceCalendar):
             for ev in self._events
             if _as_dt(ev.end) > start_date and _as_dt(ev.start) < end_date
         ]
-        if self.hold_next_fetch:
+        held = self.hold_next_fetch or (
+            self.hold_window is not None and end_date - start_date == self.hold_window
+        )
+        if held:
             self.hold_next_fetch = False
+            self.hold_window = None
             self.fetch_started.set()
             await self.release.wait()
+            if self.should_raise:  # the source failed while the request was open
+                raise RuntimeError("source unavailable")
         return snapshot
 
     async def async_delete_event(
@@ -1510,3 +1518,43 @@ def test_cache_not_used_when_short_window_fetch_fails(calendar_module, monkeypat
     ]
     assert merged.event is None
     assert merged.extra_state_attributes["last_fetch_stats"] == {"calendar.waste": "ERROR"}
+
+
+# ---------------------------------------------------------------------------
+# Third review: ownership publication, outages with a cache, polls during create
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("operation", ["delete", "update"])
+def test_older_poll_cannot_overwrite_newer_calendar_view_ownership(
+    calendar_module, operation
+):
+    """A poll that read the old owner must not override a newer calendar-view query."""
+    event = CalendarEvent(summary="Trip", start=date(2024, 1, 5), end=date(2024, 1, 6), uid="t")
+    cal_a = WindowedSourceCalendar([event])
+    cal_b = WindowedSourceCalendar([])
+    merged = _merged(calendar_module, {"calendar.a": cal_a, "calendar.b": cal_b})
+
+    async def scenario() -> None:
+        cal_a.fetch_started = asyncio.Event()
+        cal_a.release = asyncio.Event()
+        cal_a.hold_window = timedelta(days=31)
+        poll = asyncio.create_task(merged.async_update())  # reads Trip on A, then waits
+        await cal_a.fetch_started.wait()
+        # the event moves to B keeping its UID; the calendar view sees B
+        cal_a._events, cal_b._events = [], [event]
+        await merged.async_get_events(merged.hass, NOW, NOW + timedelta(days=30))
+        assert merged._resolve_sources_for_uid("t") == ["calendar.b"]
+        cal_a.release.set()
+        await poll  # the older poll publishes last
+
+    _run(scenario())
+
+    if operation == "delete":
+        _run(merged.async_delete_event("t"))
+        assert cal_a.deleted == []
+        assert cal_b.deleted[0]["uid"] == "t"
+    else:
+        _run(merged.async_update_event("t", {"summary": "Trip 2"}))
+        assert cal_a.updated == []
+        assert cal_b.updated[0]["uid"] == "t"

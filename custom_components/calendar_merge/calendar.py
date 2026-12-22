@@ -284,6 +284,12 @@ class MergedCalendarEntity(CalendarEntity):
         # so an older, slower refresh (e.g. a poll overlapping a write) cannot
         # overwrite a newer one with stale data.
         self._refresh_generation = 0
+        # Tickets for publishing the source map and fetch stats: every fetch that
+        # publishes them (refreshes and calendar-view queries) takes one when it
+        # starts; only a fetch newer than the last published one may publish, so an
+        # older refresh cannot overwrite ownership found by a newer query.
+        self._map_ticket_counter = 0
+        self._map_published_ticket = 0
         # Cached result of a complete search of the long lookahead windows: the next
         # event found there (None = none) and when the search ran (None = no valid
         # result). Only used for the entity state; write routing never comes from it.
@@ -318,12 +324,29 @@ class MergedCalendarEntity(CalendarEntity):
         start_date: datetime,
         end_date: datetime,
     ) -> list[CalendarEvent]:
+        ticket = self._take_map_ticket()
         events, source_map, fetch_stats = await self._fetch_and_merge(
             start_date, end_date
         )
+        self._publish_source_map(ticket, source_map, fetch_stats)
+        return events
+
+    def _take_map_ticket(self) -> int:
+        self._map_ticket_counter += 1
+        return self._map_ticket_counter
+
+    def _publish_source_map(
+        self,
+        ticket: int,
+        source_map: dict[str, list[str]],
+        fetch_stats: dict[str, int | str],
+    ) -> None:
+        """Publish the source map and fetch stats unless a newer fetch already did."""
+        if ticket <= self._map_published_ticket:
+            return
+        self._map_published_ticket = ticket
         self._source_map = source_map
         self._fetch_stats = fetch_stats
-        return events
 
     async def async_update(self) -> None:
         await self._async_refresh()
@@ -340,6 +363,7 @@ class MergedCalendarEntity(CalendarEntity):
         """
         self._refresh_generation += 1
         generation = self._refresh_generation
+        ticket = self._take_map_ticket()
         now = dt_util.now()
         short_end = now + timedelta(hours=LOOKAHEAD_WINDOWS_HOURS[0])
 
@@ -373,8 +397,7 @@ class MergedCalendarEntity(CalendarEntity):
             return
 
         self._event = next_event
-        self._source_map = source_map
-        self._fetch_stats = fetch_stats
+        self._publish_source_map(ticket, source_map, fetch_stats)
         if wide_result is not None:
             (self._wide_event,) = wide_result
             self._wide_checked_at = now
