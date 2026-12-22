@@ -1625,3 +1625,48 @@ def test_outdated_incomplete_refresh_keeps_newer_cache(calendar_module):
 
     assert merged.event.summary == "Trip"
     assert merged._wide_checked_at is not None
+
+
+class SlowCreateCalendar(WindowedSourceCalendar):
+    """Default calendar that exposes a created event only when its refresh completes."""
+
+    def __init__(self) -> None:
+        super().__init__([])
+        self.refresh_started = asyncio.Event()
+        self.release_refresh = asyncio.Event()
+
+    async def async_update(self) -> None:
+        self.refresh_started.set()
+        await self.release_refresh.wait()
+        await super().async_update()
+
+
+def test_poll_during_create_does_not_cache_stale_empty_result(calendar_module):
+    source = SlowCreateCalendar()
+    entities = {"calendar.home": source}
+    hass = HomeAssistant()
+    hass.data[calendar_module.CALENDAR_DOMAIN] = FakeCalendarComponent(entities)
+    hass.services = FakeServices(entities)
+    merged = calendar_module.MergedCalendarEntity(
+        hass, "entry-1", "Merged", ["calendar.home"], "calendar.home"
+    )
+
+    async def scenario() -> None:
+        create = asyncio.create_task(
+            merged.async_create_event(
+                summary="Trip",
+                start_date=date(2024, 1, 5),
+                end_date=date(2024, 1, 6),
+                uid="t",
+            )
+        )
+        await source.refresh_started.wait()  # the source has not exposed the event yet
+        await merged.async_update()  # a scheduled poll caches "no event"
+        assert merged.event is None
+        source.release_refresh.set()
+        await create
+
+    _run(scenario())
+
+    assert merged.event is not None
+    assert merged.event.summary == "Trip"

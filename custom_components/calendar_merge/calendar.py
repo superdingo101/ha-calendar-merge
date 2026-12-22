@@ -503,6 +503,9 @@ class MergedCalendarEntity(CalendarEntity):
         finally:
             self._invalidate_wide_cache()
         await self._async_refresh_default_calendar_after_create(entity)
+        # A poll during the source refresh above may have cached a result read
+        # before the source exposed the new event; never reuse it here.
+        self._invalidate_wide_cache()
         await self._async_refresh()
 
         created_event = _calendar_event_from_create_kwargs(kwargs)
