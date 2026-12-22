@@ -1223,15 +1223,23 @@ def test_long_windows_are_cached_between_polls(calendar_module, monkeypatch):
     _run(merged.async_update())
     assert _window_lengths(source) == [timedelta(hours=24)]
     assert merged.event.summary == "Paper"
-    # the far event stays resolvable for writes
-    assert merged._resolve_sources_for_uid("p") == ["calendar.waste"]
+    # the cache never feeds write routing: the far event is resolved by scanning
+    assert merged._resolve_sources_for_uid("p") == []
+    _run(merged.async_delete_event("p"))
+    assert source.deleted[0]["uid"] == "p"
+    _set_now(monkeypatch, calendar_module, NOW + timedelta(minutes=15))
+    source._events = [
+        CalendarEvent(summary="Paper", start=date(2024, 1, 4), end=date(2024, 1, 5), uid="p")
+    ]
+    _run(merged.async_update())
 
-    # after WIDE_LOOKAHEAD_REFRESH_HOURS the long windows are fetched again
+    # WIDE_LOOKAHEAD_REFRESH_HOURS after the last long search (by the delete) the
+    # long windows are fetched again
     source.windows.clear()
     _set_now(
         monkeypatch,
         calendar_module,
-        NOW + timedelta(hours=calendar_module.WIDE_LOOKAHEAD_REFRESH_HOURS),
+        NOW + timedelta(minutes=15, hours=calendar_module.WIDE_LOOKAHEAD_REFRESH_HOURS),
     )
     _run(merged.async_update())
     assert _window_lengths(source) == [timedelta(hours=24), timedelta(days=31)]
@@ -1244,11 +1252,12 @@ def test_empty_calendar_queries_long_windows_only_after_refresh_interval(
     _run(merged.async_update())
     assert len(source.windows) == 3
 
-    source.windows.clear()
-    _set_now(monkeypatch, calendar_module, NOW + timedelta(hours=1))
-    _run(merged.async_update())
-    assert _window_lengths(source) == [timedelta(hours=24)]
-    assert merged.event is None
+    for hours in (1, 2, 3):  # every later poll within the interval: short window only
+        source.windows.clear()
+        _set_now(monkeypatch, calendar_module, NOW + timedelta(hours=hours))
+        _run(merged.async_update())
+        assert _window_lengths(source) == [timedelta(hours=24)]
+        assert merged.event is None
 
 
 def test_write_refreshes_long_windows_immediately(calendar_module):
@@ -1360,3 +1369,62 @@ def test_older_refresh_finishing_first_is_still_superseded(calendar_module):
 
     assert merged.event is None
     assert merged._resolve_sources_for_uid("m") == []
+
+
+# ---------------------------------------------------------------------------
+# Cache correctness and write routing (second review)
+# ---------------------------------------------------------------------------
+
+
+def test_cached_routing_cannot_override_newer_owner(calendar_module, monkeypatch):
+    """An event that moved from A to B keeping its UID is deleted on B, not A."""
+    event = CalendarEvent(summary="Trip", start=date(2024, 1, 5), end=date(2024, 1, 6), uid="t")
+    cal_a = WindowedSourceCalendar([event])
+    cal_b = WindowedSourceCalendar([])
+    merged = _merged(calendar_module, {"calendar.a": cal_a, "calendar.b": cal_b})
+    _run(merged.async_update())  # far event cached while owned by A
+    assert merged.event.summary == "Trip"
+
+    # the event moves to B outside of this integration
+    cal_a._events, cal_b._events = [], [event]
+    _run(
+        merged.async_get_events(
+            merged.hass, NOW, NOW + timedelta(days=30)
+        )
+    )
+    assert merged._resolve_sources_for_uid("t") == ["calendar.b"]
+
+    _set_now(monkeypatch, calendar_module, NOW + timedelta(minutes=15))
+    _run(merged.async_update())  # scheduled poll using the cached far event
+    _run(merged.async_delete_event("t"))
+
+    assert cal_a.deleted == []
+    assert cal_b.deleted[0]["uid"] == "t"
+
+
+@pytest.mark.parametrize("operation", ["delete", "update"])
+def test_partial_write_failure_still_invalidates_cache(calendar_module, operation):
+    event = CalendarEvent(summary="Dup", start=date(2024, 1, 5), end=date(2024, 1, 6), uid="d")
+    cal_a = WindowedSourceCalendar([event])
+    cal_b = WindowedSourceCalendar([event])
+    cal_b.should_raise_on_delete = True
+    cal_b.should_raise_on_update = True
+    merged = _merged(calendar_module, {"calendar.a": cal_a, "calendar.b": cal_b})
+    _run(merged.async_update())
+    assert merged._resolve_sources_for_uid("d") == ["calendar.a", "calendar.b"]
+
+    with pytest.raises(HomeAssistantError) as err:
+        if operation == "delete":
+            _run(merged.async_delete_event("d"))
+        else:
+            _run(merged.async_update_event("d", {"summary": "x"}))
+    # the existing error reporting is preserved
+    assert "calendar.b" in str(err.value)
+    assert merged._wide_checked_at is None
+
+    # the next poll searches the long windows again and sees the real owners
+    cal_a.windows.clear()
+    _run(merged.async_update())
+    assert _window_lengths(cal_a) == [timedelta(hours=24), timedelta(days=31)]
+    expected = ["calendar.b"] if operation == "delete" else ["calendar.a", "calendar.b"]
+    assert merged._resolve_sources_for_uid("d") == expected

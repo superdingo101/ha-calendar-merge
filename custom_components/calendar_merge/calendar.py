@@ -285,11 +285,10 @@ class MergedCalendarEntity(CalendarEntity):
         # overwrite a newer one with stale data.
         self._refresh_generation = 0
         # Cached result of the long lookahead windows: the next event found there
-        # (None = none), when the search ran (None = no valid result) and the
-        # source map of that fetch, so the far event stays resolvable for writes.
+        # (None = none) and when the search ran (None = no valid result). Only used
+        # for the entity state; write routing never comes from it.
         self._wide_event: CalendarEvent | None = None
         self._wide_checked_at: datetime | None = None
-        self._wide_source_map: dict[str, list[str]] = {}
 
     # ------------------------------------------------------------------
     # Read interface
@@ -329,7 +328,7 @@ class MergedCalendarEntity(CalendarEntity):
     async def async_update(self) -> None:
         await self._async_refresh()
 
-    async def _async_refresh(self, force_wide: bool = False) -> None:
+    async def _async_refresh(self) -> None:
         """
         Determine the current/next event and publish it with the source map.
 
@@ -341,25 +340,22 @@ class MergedCalendarEntity(CalendarEntity):
         self._refresh_generation += 1
         generation = self._refresh_generation
         now = dt_util.now()
-        if force_wide:
-            # A write changed the source calendars: the cached far event is stale.
-            self._wide_checked_at = None
 
         next_event, source_map, fetch_stats = await self._async_find_next_event(
             now, LOOKAHEAD_WINDOWS_HOURS[:1]
         )
-        wide_result: tuple[CalendarEvent | None, dict[str, list[str]]] | None = None
+        wide_result: tuple[CalendarEvent | None] | None = None
         if next_event is None:
             if self._wide_cache_valid(now):
+                # the source map stays the one of this refresh's fetch
                 next_event = self._wide_event
-                source_map = {**self._wide_source_map, **source_map}
             else:
                 (
                     next_event,
                     source_map,
                     fetch_stats,
                 ) = await self._async_find_next_event(now, LOOKAHEAD_WINDOWS_HOURS[1:])
-                wide_result = (next_event, source_map)
+                wide_result = (next_event,)
 
         if generation != self._refresh_generation:
             _LOGGER.debug(
@@ -372,7 +368,7 @@ class MergedCalendarEntity(CalendarEntity):
         self._source_map = source_map
         self._fetch_stats = fetch_stats
         if wide_result is not None:
-            self._wide_event, self._wide_source_map = wide_result
+            (self._wide_event,) = wide_result
             self._wide_checked_at = now
 
     def _wide_cache_valid(self, now: datetime) -> bool:
@@ -382,6 +378,16 @@ class MergedCalendarEntity(CalendarEntity):
         if now - self._wide_checked_at >= timedelta(hours=WIDE_LOOKAHEAD_REFRESH_HOURS):
             return False
         return self._wide_event is None or _to_datetime(self._wide_event.end) > now
+
+    def _invalidate_wide_cache(self) -> None:
+        """
+        Forget the cached long-window result after a write through this entity.
+
+        Also discards refreshes still running, as they may have read the source
+        calendars before the write.
+        """
+        self._wide_checked_at = None
+        self._refresh_generation += 1
 
     async def _async_find_next_event(
         self,
@@ -439,9 +445,12 @@ class MergedCalendarEntity(CalendarEntity):
             kwargs.get("summary", "<no title>"),
             self._default_calendar,
         )
-        await entity.async_create_event(**kwargs)
+        try:
+            await entity.async_create_event(**kwargs)
+        finally:
+            self._invalidate_wide_cache()
         await self._async_refresh_default_calendar_after_create(entity)
-        await self._async_refresh(force_wide=True)
+        await self._async_refresh()
 
         created_event = _calendar_event_from_create_kwargs(kwargs)
         if created_event is not None:
@@ -499,13 +508,15 @@ class MergedCalendarEntity(CalendarEntity):
                 errors.append(f"{entity_id}: {exc}")
                 _LOGGER.exception("Error updating event on %s", entity_id)
 
+        # Also after a partial failure: the sources that succeeded did change.
+        self._invalidate_wide_cache()
         if errors:
             raise HomeAssistantError(
                 "Calendar Merge: the following source calendar(s) failed to update:\n"
                 + "\n".join(f"  • {e}" for e in errors)
             )
 
-        await self._async_refresh(force_wide=True)
+        await self._async_refresh()
 
     async def async_delete_event(
         self,
@@ -543,13 +554,15 @@ class MergedCalendarEntity(CalendarEntity):
                 errors.append(f"{entity_id}: {exc}")
                 _LOGGER.exception("Error deleting event on %s", entity_id)
 
+        # Also after a partial failure: the sources that succeeded did change.
+        self._invalidate_wide_cache()
         if errors:
             raise HomeAssistantError(
                 "Calendar Merge: the following source calendar(s) failed to delete:\n"
                 + "\n".join(f"  • {e}" for e in errors)
             )
 
-        await self._async_refresh(force_wide=True)
+        await self._async_refresh()
 
     # ------------------------------------------------------------------
     # Internal helpers
