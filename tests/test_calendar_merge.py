@@ -1190,9 +1190,10 @@ def test_update_picks_earliest_event_across_sources(calendar_module):
     _run(merged.async_update())
 
     assert merged.event.summary == "Sooner"
+    # fetch stats describe the first window, as on main
     assert merged.extra_state_attributes["last_fetch_stats"] == {
         "calendar.later": 0,
-        "calendar.sooner": 1,
+        "calendar.sooner": 0,
     }
 
 
@@ -1213,7 +1214,7 @@ def test_update_tolerates_failing_and_missing_sources(calendar_module):
     assert merged.event.summary == "Bio"
     assert merged.extra_state_attributes["last_fetch_stats"] == {
         "calendar.failing": "ERROR",
-        "calendar.working": 1,
+        "calendar.working": 0,
         "calendar.missing": "NOT FOUND",
     }
 
@@ -1282,8 +1283,9 @@ def test_write_refreshes_long_windows_immediately(calendar_module):
 
     _run(merged.async_delete_event("p"))
 
-    # the cache is not used after a write: the long windows are fetched again
-    assert _window_lengths(source) == [timedelta(hours=24), timedelta(days=31)]
+    # (the far event is resolved by scanning the source first, then) the cache is
+    # not used after a write: the long windows are fetched again
+    assert _window_lengths(source)[-2:] == [timedelta(hours=24), timedelta(days=31)]
     assert merged.event.summary == "Bio"
 
 
@@ -1293,14 +1295,14 @@ def test_source_map_follows_refreshes(calendar_module):
         [CalendarEvent(summary="Paper", start=date(2024, 1, 4), end=date(2024, 1, 5), uid="p")],
     )
     _run(merged.async_update())
-    # the event found in a long window can be updated through the merged entity
-    assert merged._resolve_sources_for_uid("p") == ["calendar.waste"]
+    # ownership seen in a long window is not published (as on main) ...
+    assert merged._resolve_sources_for_uid("p") == []
+    # ... the event is still updated and deleted on its source via the source scan
     _run(merged.async_update_event("p", {"summary": "Paper bin"}))
     assert source.updated[0]["uid"] == "p"
-
-    # after it is gone from the source, the next refresh drops it from the map
-    source._events = []
     _run(merged.async_delete_event("p"))
+    assert source.deleted[0]["uid"] == "p"
+    # the refresh after the delete leaves no event and no stale owner
     assert merged.event is None
     assert merged._resolve_sources_for_uid("p") == []
 
@@ -1419,7 +1421,6 @@ def test_partial_write_failure_still_invalidates_cache(calendar_module, operatio
     cal_b.should_raise_on_update = True
     merged = _merged(calendar_module, {"calendar.a": cal_a, "calendar.b": cal_b})
     _run(merged.async_update())
-    assert merged._resolve_sources_for_uid("d") == ["calendar.a", "calendar.b"]
 
     with pytest.raises(HomeAssistantError) as err:
         if operation == "delete":
@@ -1430,12 +1431,20 @@ def test_partial_write_failure_still_invalidates_cache(calendar_module, operatio
     assert "calendar.b" in str(err.value)
     assert merged._wide_checked_at is None
 
-    # the next poll searches the long windows again and sees the real owners
+    # the next poll searches the long windows again
     cal_a.windows.clear()
     _run(merged.async_update())
     assert _window_lengths(cal_a) == [timedelta(hours=24), timedelta(days=31)]
-    expected = ["calendar.b"] if operation == "delete" else ["calendar.a", "calendar.b"]
-    assert merged._resolve_sources_for_uid("d") == expected
+    # a retry is routed to the calendars that really own the event now
+    cal_b.should_raise_on_delete = cal_b.should_raise_on_update = False
+    if operation == "delete":
+        _run(merged.async_delete_event("d"))
+        assert len(cal_a.deleted) == 1  # already removed from A by the first attempt
+        assert [d["uid"] for d in cal_b.deleted] == ["d"]
+    else:
+        _run(merged.async_update_event("d", {"summary": "y"}))
+        assert len(cal_a.updated) == 2
+        assert [d["uid"] for d in cal_b.updated] == ["d"]
 
 
 def test_cached_event_entering_short_window_is_rechecked(calendar_module, monkeypatch):
@@ -1670,3 +1679,40 @@ def test_poll_during_create_does_not_cache_stale_empty_result(calendar_module):
 
     assert merged.event is not None
     assert merged.event.summary == "Trip"
+
+
+# ---------------------------------------------------------------------------
+# Fourth review: long-window searches must not affect write routing
+# ---------------------------------------------------------------------------
+
+
+def test_long_search_keeps_recurring_event_owners(calendar_module):
+    """A later occurrence only on A must not narrow the first occurrence's owners."""
+    first = CalendarEvent(summary="Yoga", start=date(2024, 1, 5), end=date(2024, 1, 6), uid="r")
+    later = CalendarEvent(summary="Yoga", start=date(2024, 1, 12), end=date(2024, 1, 13), uid="r")
+    cal_a = WindowedSourceCalendar([first, later])
+    cal_b = WindowedSourceCalendar([first])
+    merged = _merged(calendar_module, {"calendar.a": cal_a, "calendar.b": cal_b})
+    _run(merged.async_update())  # 31-day search sees both occurrences
+    assert merged.event.summary == "Yoga"
+
+    _run(merged.async_delete_event("r", recurrence_id="20240105"))
+
+    assert [d["uid"] for d in cal_a.deleted] == ["r"]
+    assert [d["uid"] for d in cal_b.deleted] == ["r"]
+
+
+def test_incomplete_long_search_does_not_narrow_owners(calendar_module):
+    """A source failing during the long search is still a delete target once it is back."""
+    dup = CalendarEvent(summary="Dentist", start=date(2024, 1, 5), end=date(2024, 1, 6), uid="d")
+    cal_a = WindowedSourceCalendar([dup])
+    cal_b = WindowedSourceCalendar([dup], should_raise=True)
+    merged = _merged(calendar_module, {"calendar.a": cal_a, "calendar.b": cal_b})
+    _run(merged.async_update())  # B fails: only A returns the event
+    assert merged.event.summary == "Dentist"
+
+    cal_b.should_raise = False  # recovered before the user deletes
+    _run(merged.async_delete_event("d"))
+
+    assert [d["uid"] for d in cal_a.deleted] == ["d"]
+    assert [d["uid"] for d in cal_b.deleted] == ["d"]

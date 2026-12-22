@@ -357,9 +357,12 @@ class MergedCalendarEntity(CalendarEntity):
 
         The first lookahead window is fetched on every refresh. Only when it holds
         no upcoming event are the longer windows used – from the cache when it is
-        still valid (see _wide_cache_valid), otherwise by fetching them. The source
-        map always comes from the fetches of this refresh. The result is published
-        only if no newer refresh started (or no write happened) in the meantime.
+        still valid (see _wide_cache_valid), otherwise by fetching them. The long
+        windows only determine the next event: the source map and fetch stats
+        always come from the first window, as before the long windows existed, so
+        write routing for events further away falls back to scanning the sources.
+        The result is published only if no newer refresh started (or no write
+        happened) in the meantime.
         """
         self._refresh_generation += 1
         generation = self._refresh_generation
@@ -379,12 +382,13 @@ class MergedCalendarEntity(CalendarEntity):
             if short_complete and self._wide_cache_valid(now, short_end):
                 next_event = self._wide_event
             else:
-                (
-                    next_event,
-                    source_map,
-                    fetch_stats,
-                    wide_complete,
-                ) = await self._async_find_next_event(now, LOOKAHEAD_WINDOWS_HOURS[1:])
+                # Ownership seen in the long windows is not published: a later
+                # occurrence of a recurring event or a source failing during the
+                # search could narrow the owners of an event (only one occurrence
+                # per UID is kept in the map), and it would bypass the source scan.
+                next_event, _, _, wide_complete = await self._async_find_next_event(
+                    now, LOOKAHEAD_WINDOWS_HOURS[1:]
+                )
                 # A search with a failing or missing source is not reusable: the
                 # source may hold an earlier event once it is back.
                 complete = complete and wide_complete
