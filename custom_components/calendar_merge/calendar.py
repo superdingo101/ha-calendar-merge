@@ -374,6 +374,7 @@ class MergedCalendarEntity(CalendarEntity):
             short_complete,
         ) = await self._async_find_next_event(now, LOOKAHEAD_WINDOWS_HOURS[:1])
         wide_result: tuple[CalendarEvent | None] | None = None
+        complete = short_complete
         if next_event is None:
             if short_complete and self._wide_cache_valid(now, short_end):
                 next_event = self._wide_event
@@ -386,6 +387,7 @@ class MergedCalendarEntity(CalendarEntity):
                 ) = await self._async_find_next_event(now, LOOKAHEAD_WINDOWS_HOURS[1:])
                 # A search with a failing or missing source is not reusable: the
                 # source may hold an earlier event once it is back.
+                complete = complete and wide_complete
                 if wide_complete:
                     wide_result = (next_event,)
 
@@ -401,6 +403,11 @@ class MergedCalendarEntity(CalendarEntity):
         if wide_result is not None:
             (self._wide_event,) = wide_result
             self._wide_checked_at = now
+        elif not complete:
+            # A source failed or was missing: an earlier long-window result may be
+            # outdated once it is back, so do not reuse it. Only reached by the
+            # newest refresh, so an outdated refresh cannot drop a newer result.
+            self._wide_checked_at = None
 
     def _wide_cache_valid(self, now: datetime, short_end: datetime) -> bool:
         """

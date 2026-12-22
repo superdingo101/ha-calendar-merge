@@ -1558,3 +1558,70 @@ def test_older_poll_cannot_overwrite_newer_calendar_view_ownership(
         _run(merged.async_update_event("t", {"summary": "Trip 2"}))
         assert cal_a.updated == []
         assert cal_b.updated[0]["uid"] == "t"
+
+
+def test_outage_invalidates_cached_empty_result(calendar_module, monkeypatch):
+    merged, source = _merged_with(calendar_module, [])
+    _run(merged.async_update())  # complete search: "no event" cached
+    assert merged.event is None
+
+    source.should_raise = True  # outage: incomplete refresh
+    _set_now(monkeypatch, calendar_module, NOW + timedelta(minutes=15))
+    _run(merged.async_update())
+
+    source.should_raise = False  # recovered with an event three days ahead
+    source._events = [
+        CalendarEvent(summary="Paper", start=date(2024, 1, 4), end=date(2024, 1, 5), uid="p")
+    ]
+    _set_now(monkeypatch, calendar_module, NOW + timedelta(minutes=30))
+    _run(merged.async_update())
+
+    assert merged.event.summary == "Paper"
+
+
+def test_outage_invalidates_cached_event(calendar_module, monkeypatch):
+    far = WindowedSourceCalendar(
+        [CalendarEvent(summary="Ski", start=date(2024, 2, 10), end=date(2024, 2, 11), uid="s")]
+    )
+    flaky = WindowedSourceCalendar([])
+    merged = _merged(calendar_module, {"calendar.far": far, "calendar.flaky": flaky})
+    _run(merged.async_update())  # complete search: Ski cached
+    assert merged.event.summary == "Ski"
+
+    flaky.should_raise = True
+    _set_now(monkeypatch, calendar_module, NOW + timedelta(minutes=15))
+    _run(merged.async_update())
+
+    flaky.should_raise = False  # recovered with an earlier event
+    flaky._events = [
+        CalendarEvent(summary="Paper", start=date(2024, 1, 4), end=date(2024, 1, 5), uid="p")
+    ]
+    _set_now(monkeypatch, calendar_module, NOW + timedelta(minutes=30))
+    _run(merged.async_update())
+
+    assert merged.event.summary == "Paper"
+
+
+def test_outdated_incomplete_refresh_keeps_newer_cache(calendar_module):
+    """An incomplete refresh that a newer one overtook must not drop the newer result."""
+    merged, source = _merged_with(
+        calendar_module,
+        [CalendarEvent(summary="Trip", start=date(2024, 1, 5), end=date(2024, 1, 6), uid="t")],
+    )
+
+    async def scenario() -> None:
+        source.fetch_started = asyncio.Event()
+        source.release = asyncio.Event()
+        source.hold_next_fetch = True
+        older = asyncio.create_task(merged.async_update())  # holds its 24 h fetch
+        await source.fetch_started.wait()
+        await merged.async_update()  # newer refresh: complete, Trip cached
+        assert merged._wide_checked_at is not None
+        source.should_raise = True  # the older request now fails
+        source.release.set()
+        await older
+
+    _run(scenario())
+
+    assert merged.event.summary == "Trip"
+    assert merged._wide_checked_at is not None
