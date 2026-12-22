@@ -1126,6 +1126,22 @@ def test_update_finds_next_event_more_than_a_day_ahead(calendar_module):
     assert _window_lengths(source) == [timedelta(hours=24), timedelta(days=31)]
 
 
+def test_update_finds_next_event_more_than_31_days_ahead(calendar_module):
+    merged, source = _merged_with(
+        calendar_module,
+        [CalendarEvent(summary="Ski", start=date(2024, 3, 1), end=date(2024, 3, 2))],
+    )
+
+    _run(merged.async_update())
+
+    assert merged.event.summary == "Ski"
+    assert _window_lengths(source) == [
+        timedelta(hours=24),
+        timedelta(days=31),
+        timedelta(days=366),
+    ]
+
+
 def test_update_uses_first_window_when_event_is_today(calendar_module):
     merged, source = _merged_with(
         calendar_module,
@@ -1152,6 +1168,46 @@ def test_update_without_any_event_clears_event(calendar_module):
 
     assert merged.event is None
     assert len(source.windows) == 3
+
+
+def test_update_picks_earliest_event_across_sources(calendar_module):
+    later = WindowedSourceCalendar(
+        [CalendarEvent(summary="Later", start=date(2024, 2, 10), end=date(2024, 2, 11), uid="a")]
+    )
+    sooner = WindowedSourceCalendar(
+        [CalendarEvent(summary="Sooner", start=date(2024, 1, 4), end=date(2024, 1, 5), uid="b")]
+    )
+    merged = _merged(calendar_module, {"calendar.later": later, "calendar.sooner": sooner})
+
+    _run(merged.async_update())
+
+    assert merged.event.summary == "Sooner"
+    assert merged.extra_state_attributes["last_fetch_stats"] == {
+        "calendar.later": 0,
+        "calendar.sooner": 1,
+    }
+
+
+def test_update_tolerates_failing_and_missing_sources(calendar_module):
+    failing = WindowedSourceCalendar([], should_raise=True)
+    working = WindowedSourceCalendar(
+        [CalendarEvent(summary="Bio", start=date(2024, 1, 3), end=date(2024, 1, 4), uid="bio")]
+    )
+    sources = {"calendar.failing": failing, "calendar.working": working}
+    hass = HomeAssistant()
+    hass.data[calendar_module.CALENDAR_DOMAIN] = FakeCalendarComponent(sources)
+    merged = calendar_module.MergedCalendarEntity(
+        hass, "entry-1", "Merged", [*sources, "calendar.missing"], None
+    )
+
+    _run(merged.async_update())
+
+    assert merged.event.summary == "Bio"
+    assert merged.extra_state_attributes["last_fetch_stats"] == {
+        "calendar.failing": "ERROR",
+        "calendar.working": 1,
+        "calendar.missing": "NOT FOUND",
+    }
 
 
 def test_long_windows_are_cached_between_polls(calendar_module, monkeypatch):
@@ -1212,6 +1268,24 @@ def test_write_refreshes_long_windows_immediately(calendar_module):
     # the cache is not used after a write: the long windows are fetched again
     assert _window_lengths(source) == [timedelta(hours=24), timedelta(days=31)]
     assert merged.event.summary == "Bio"
+
+
+def test_source_map_follows_refreshes(calendar_module):
+    merged, source = _merged_with(
+        calendar_module,
+        [CalendarEvent(summary="Paper", start=date(2024, 1, 4), end=date(2024, 1, 5), uid="p")],
+    )
+    _run(merged.async_update())
+    # the event found in a long window can be updated through the merged entity
+    assert merged._resolve_sources_for_uid("p") == ["calendar.waste"]
+    _run(merged.async_update_event("p", {"summary": "Paper bin"}))
+    assert source.updated[0]["uid"] == "p"
+
+    # after it is gone from the source, the next refresh drops it from the map
+    source._events = []
+    _run(merged.async_delete_event("p"))
+    assert merged.event is None
+    assert merged._resolve_sources_for_uid("p") == []
 
 
 def test_poll_overlapping_delete_does_not_publish_stale_event(calendar_module):
