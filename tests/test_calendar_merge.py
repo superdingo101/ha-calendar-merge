@@ -1319,7 +1319,7 @@ def test_poll_overlapping_delete_does_not_publish_stale_event(calendar_module):
 
 
 def test_older_refresh_finishing_first_is_still_superseded(calendar_module):
-    """When the newer refresh finishes after the older one, the newer result wins."""
+    """The older refresh finishes first, the newer one last: the newer result stays."""
     meeting = CalendarEvent(
         summary="Meeting",
         start=datetime(2024, 1, 1, 10, 0, tzinfo=timezone.utc),
@@ -1329,25 +1329,34 @@ def test_older_refresh_finishing_first_is_still_superseded(calendar_module):
     merged, source = _merged_with(calendar_module, [meeting])
 
     async def scenario() -> None:
-        source.fetch_started = asyncio.Event()
-        source.release = asyncio.Event()
-        source.hold_next_fetch = True
-        newer_done = asyncio.Event()
+        older_reading = asyncio.Event()
+        release_older = asyncio.Event()
+        newer_reading = asyncio.Event()
+        release_newer = asyncio.Event()
+        holds = [(older_reading, release_older), (newer_reading, release_newer)]
+        original = WindowedSourceCalendar.async_get_events
 
-        async def newer() -> None:
-            await source.fetch_started.wait()
-            source._events = []  # the event disappears before the newer refresh reads
-            await merged.async_update()
-            newer_done.set()
+        async def held(self, hass, start_date, end_date):
+            result = await original(self, hass, start_date, end_date)
+            if holds:
+                reading, release = holds.pop(0)
+                reading.set()
+                await release.wait()
+            return result
 
-        older = asyncio.create_task(merged.async_update())  # holds with [Meeting]
-        task = asyncio.create_task(newer())
-        await newer_done.wait()
+        source.async_get_events = types.MethodType(held, source)
+        older = asyncio.create_task(merged.async_update())  # reads [Meeting]
+        await older_reading.wait()
+        source._events = []  # the event is gone before the newer refresh reads
+        newer = asyncio.create_task(merged.async_update())  # reads []
+        await newer_reading.wait()
+        release_older.set()
+        await older  # the older refresh finishes first and must be discarded
         assert merged.event is None
-        source.release.set()
-        await older
-        await task
+        release_newer.set()
+        await newer  # the newer refresh finishes last and publishes its result
 
     _run(scenario())
 
     assert merged.event is None
+    assert merged._resolve_sources_for_uid("m") == []
