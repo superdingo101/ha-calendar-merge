@@ -284,9 +284,9 @@ class MergedCalendarEntity(CalendarEntity):
         # so an older, slower refresh (e.g. a poll overlapping a write) cannot
         # overwrite a newer one with stale data.
         self._refresh_generation = 0
-        # Cached result of the long lookahead windows: the next event found there
-        # (None = none) and when the search ran (None = no valid result). Only used
-        # for the entity state; write routing never comes from it.
+        # Cached result of a complete search of the long lookahead windows: the next
+        # event found there (None = none) and when the search ran (None = no valid
+        # result). Only used for the entity state; write routing never comes from it.
         self._wide_event: CalendarEvent | None = None
         self._wide_checked_at: datetime | None = None
 
@@ -334,28 +334,36 @@ class MergedCalendarEntity(CalendarEntity):
 
         The first lookahead window is fetched on every refresh. Only when it holds
         no upcoming event are the longer windows used – from the cache when it is
-        still valid, otherwise by fetching them. The result is published only if no
-        newer refresh started in the meantime.
+        still valid (see _wide_cache_valid), otherwise by fetching them. The source
+        map always comes from the fetches of this refresh. The result is published
+        only if no newer refresh started (or no write happened) in the meantime.
         """
         self._refresh_generation += 1
         generation = self._refresh_generation
         now = dt_util.now()
+        short_end = now + timedelta(hours=LOOKAHEAD_WINDOWS_HOURS[0])
 
-        next_event, source_map, fetch_stats = await self._async_find_next_event(
-            now, LOOKAHEAD_WINDOWS_HOURS[:1]
-        )
+        (
+            next_event,
+            source_map,
+            fetch_stats,
+            short_complete,
+        ) = await self._async_find_next_event(now, LOOKAHEAD_WINDOWS_HOURS[:1])
         wide_result: tuple[CalendarEvent | None] | None = None
         if next_event is None:
-            if self._wide_cache_valid(now):
-                # the source map stays the one of this refresh's fetch
+            if short_complete and self._wide_cache_valid(now, short_end):
                 next_event = self._wide_event
             else:
                 (
                     next_event,
                     source_map,
                     fetch_stats,
+                    wide_complete,
                 ) = await self._async_find_next_event(now, LOOKAHEAD_WINDOWS_HOURS[1:])
-                wide_result = (next_event,)
+                # A search with a failing or missing source is not reusable: the
+                # source may hold an earlier event once it is back.
+                if wide_complete:
+                    wide_result = (next_event,)
 
         if generation != self._refresh_generation:
             _LOGGER.debug(
@@ -371,13 +379,21 @@ class MergedCalendarEntity(CalendarEntity):
             (self._wide_event,) = wide_result
             self._wide_checked_at = now
 
-    def _wide_cache_valid(self, now: datetime) -> bool:
-        """Return True if the cached result of the long windows can be reused."""
+    def _wide_cache_valid(self, now: datetime, short_end: datetime) -> bool:
+        """
+        Return True if the cached result of the long windows can be reused.
+
+        Only called after a complete short-window fetch found no upcoming event. A
+        cached event that already lies in the short window was therefore not found
+        by that fresh fetch (deleted or moved), so the cache is not valid any more.
+        """
         if self._wide_checked_at is None:
             return False
         if now - self._wide_checked_at >= timedelta(hours=WIDE_LOOKAHEAD_REFRESH_HOURS):
             return False
-        return self._wide_event is None or _to_datetime(self._wide_event.end) > now
+        if self._wide_event is None:
+            return True
+        return _to_datetime(self._wide_event.start) >= short_end
 
     def _invalidate_wide_cache(self) -> None:
         """
@@ -393,22 +409,29 @@ class MergedCalendarEntity(CalendarEntity):
         self,
         now: datetime,
         windows_hours: tuple[int, ...],
-    ) -> tuple[CalendarEvent | None, dict[str, list[str]], dict[str, int | str]]:
+    ) -> tuple[
+        CalendarEvent | None, dict[str, list[str]], dict[str, int | str], bool
+    ]:
         """
         Search the windows in order and return the first upcoming event.
 
-        Returns (event or None, source_map, fetch_stats) of the last fetched window.
+        Returns (event or None, source_map, fetch_stats, complete) of the last fetched
+        window; complete is False if any source failed or was missing in any window.
         """
         source_map: dict[str, list[str]] = {}
         fetch_stats: dict[str, int | str] = {}
+        complete = True
         for hours in windows_hours:
             events, source_map, fetch_stats = await self._fetch_and_merge(
                 now, now + timedelta(hours=hours)
             )
+            complete = complete and all(
+                isinstance(value, int) for value in fetch_stats.values()
+            )
             for ev in sorted(events, key=lambda e: _to_datetime(e.start)):
                 if _to_datetime(ev.end) > now:
-                    return ev, source_map, fetch_stats
-        return None, source_map, fetch_stats
+                    return ev, source_map, fetch_stats, complete
+        return None, source_map, fetch_stats, complete
 
     # ------------------------------------------------------------------
     # Write interface

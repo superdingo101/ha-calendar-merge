@@ -1428,3 +1428,85 @@ def test_partial_write_failure_still_invalidates_cache(calendar_module, operatio
     assert _window_lengths(cal_a) == [timedelta(hours=24), timedelta(days=31)]
     expected = ["calendar.b"] if operation == "delete" else ["calendar.a", "calendar.b"]
     assert merged._resolve_sources_for_uid("d") == expected
+
+
+def test_cached_event_entering_short_window_is_rechecked(calendar_module, monkeypatch):
+    """A cached event deleted at its source must not be republished once it is near."""
+    event = CalendarEvent(
+        summary="Dentist",
+        start=datetime(2024, 1, 2, 9, 0, tzinfo=timezone.utc),  # 25 h ahead
+        end=datetime(2024, 1, 2, 10, 0, tzinfo=timezone.utc),
+        uid="x",
+    )
+    merged, source = _merged_with(calendar_module, [event])
+    _run(merged.async_update())
+    assert merged.event.summary == "Dentist"
+
+    source._events = []  # deleted directly in the source
+    _set_now(monkeypatch, calendar_module, NOW + timedelta(hours=2))
+    _run(merged.async_update())
+
+    assert merged.event is None
+
+
+def test_incomplete_wide_search_is_not_cached(calendar_module, monkeypatch):
+    """A source missing at startup is searched again on the next poll."""
+    late = WindowedSourceCalendar(
+        [CalendarEvent(summary="Bio", start=date(2024, 1, 4), end=date(2024, 1, 5), uid="b")]
+    )
+    sources: dict[str, CalendarEntity] = {}
+    hass = HomeAssistant()
+    hass.data[calendar_module.CALENDAR_DOMAIN] = FakeCalendarComponent(sources)
+    merged = calendar_module.MergedCalendarEntity(
+        hass, "entry-1", "Merged", ["calendar.late"], None
+    )
+    _run(merged.async_update())  # NOT FOUND in every window
+    assert merged.event is None
+    assert merged._wide_checked_at is None
+
+    sources["calendar.late"] = late  # registered now
+    _set_now(monkeypatch, calendar_module, NOW + timedelta(minutes=15))
+    _run(merged.async_update())
+
+    assert merged.event.summary == "Bio"
+
+
+def test_recovering_source_with_earlier_event_wins(calendar_module, monkeypatch):
+    far = WindowedSourceCalendar(
+        [CalendarEvent(summary="Ski", start=date(2024, 2, 10), end=date(2024, 2, 11), uid="s")]
+    )
+    flaky = WindowedSourceCalendar(
+        [CalendarEvent(summary="Paper", start=date(2024, 1, 4), end=date(2024, 1, 5), uid="p")],
+        should_raise=True,
+    )
+    merged = _merged(calendar_module, {"calendar.far": far, "calendar.flaky": flaky})
+    _run(merged.async_update())
+    assert merged.event.summary == "Ski"
+
+    flaky.should_raise = False  # recovered
+    _set_now(monkeypatch, calendar_module, NOW + timedelta(minutes=15))
+    _run(merged.async_update())
+
+    assert merged.event.summary == "Paper"
+
+
+def test_cache_not_used_when_short_window_fetch_fails(calendar_module, monkeypatch):
+    merged, source = _merged_with(
+        calendar_module,
+        [CalendarEvent(summary="Paper", start=date(2024, 1, 4), end=date(2024, 1, 5), uid="p")],
+    )
+    _run(merged.async_update())
+    source.windows.clear()
+    source.should_raise = True
+
+    _set_now(monkeypatch, calendar_module, NOW + timedelta(minutes=15))
+    _run(merged.async_update())
+
+    # the long windows are tried again instead of trusting the cache
+    assert _window_lengths(source) == [
+        timedelta(hours=24),
+        timedelta(days=31),
+        timedelta(days=366),
+    ]
+    assert merged.event is None
+    assert merged.extra_state_attributes["last_fetch_stats"] == {"calendar.waste": "ERROR"}
