@@ -22,7 +22,8 @@ from .const import (
     CONF_DEFAULT_CALENDAR,
     CONF_SOURCE_CALENDARS,
     DOMAIN,
-    LOOKAHEAD_HOURS,
+    LOOKAHEAD_WINDOWS_HOURS,
+    WIDE_LOOKAHEAD_REFRESH_HOURS,
     MERGE_BLOCK_SENTINEL,
 )
 
@@ -279,6 +280,21 @@ class MergedCalendarEntity(CalendarEntity):
         self._source_map: dict[str, list[str]] = {}
         # entity_id → event count or error string; updated on every fetch
         self._fetch_stats: dict[str, int | str] = {}
+        # Incremented by every refresh; only the newest refresh publishes its result,
+        # so an older, slower refresh (e.g. a poll overlapping a write) cannot
+        # overwrite a newer one with stale data.
+        self._refresh_generation = 0
+        # Tickets for publishing the source map and fetch stats: every fetch that
+        # publishes them (refreshes and calendar-view queries) takes one when it
+        # starts; only a fetch newer than the last published one may publish, so an
+        # older refresh cannot overwrite ownership found by a newer query.
+        self._map_ticket_counter = 0
+        self._map_published_ticket = 0
+        # Cached result of a complete search of the long lookahead windows: the next
+        # event found there (None = none) and when the search ran (None = no valid
+        # result). Only used for the entity state; write routing never comes from it.
+        self._wide_event: CalendarEvent | None = None
+        self._wide_checked_at: datetime | None = None
 
     # ------------------------------------------------------------------
     # Read interface
@@ -308,20 +324,148 @@ class MergedCalendarEntity(CalendarEntity):
         start_date: datetime,
         end_date: datetime,
     ) -> list[CalendarEvent]:
-        events, source_map = await self._fetch_and_merge(start_date, end_date)
-        self._source_map = source_map
+        ticket = self._take_map_ticket()
+        events, source_map, fetch_stats = await self._fetch_and_merge(
+            start_date, end_date
+        )
+        self._publish_source_map(ticket, source_map, fetch_stats)
         return events
 
-    async def async_update(self) -> None:
-        now = dt_util.now()
-        end = now + timedelta(hours=LOOKAHEAD_HOURS)
-        events, source_map = await self._fetch_and_merge(now, end)
+    def _take_map_ticket(self) -> int:
+        self._map_ticket_counter += 1
+        return self._map_ticket_counter
+
+    def _publish_source_map(
+        self,
+        ticket: int,
+        source_map: dict[str, list[str]],
+        fetch_stats: dict[str, int | str],
+    ) -> None:
+        """Publish the source map and fetch stats unless a newer fetch already did."""
+        if ticket <= self._map_published_ticket:
+            return
+        self._map_published_ticket = ticket
         self._source_map = source_map
-        self._event = None
-        for ev in sorted(events, key=lambda e: _to_datetime(e.start)):
-            if _to_datetime(ev.end) > now:
-                self._event = ev
-                break
+        self._fetch_stats = fetch_stats
+
+    async def async_update(self) -> None:
+        await self._async_refresh()
+
+    async def _async_refresh(self) -> None:
+        """
+        Determine the current/next event and publish it with the source map.
+
+        The first lookahead window is fetched on every refresh. Only when it holds
+        no upcoming event are the longer windows used – from the cache when it is
+        still valid (see _wide_cache_valid), otherwise by fetching them. The long
+        windows only determine the next event: the source map and fetch stats
+        always come from the first window, as before the long windows existed, so
+        write routing for events further away falls back to scanning the sources.
+        The result is published only if no newer refresh started (or no write
+        happened) in the meantime.
+        """
+        self._refresh_generation += 1
+        generation = self._refresh_generation
+        ticket = self._take_map_ticket()
+        now = dt_util.now()
+        short_end = now + timedelta(hours=LOOKAHEAD_WINDOWS_HOURS[0])
+
+        (
+            next_event,
+            source_map,
+            fetch_stats,
+            short_complete,
+        ) = await self._async_find_next_event(now, LOOKAHEAD_WINDOWS_HOURS[:1])
+        wide_result: tuple[CalendarEvent | None] | None = None
+        complete = short_complete
+        if next_event is None:
+            if short_complete and self._wide_cache_valid(now, short_end):
+                next_event = self._wide_event
+            else:
+                # Ownership seen in the long windows is not published: a later
+                # occurrence of a recurring event or a source failing during the
+                # search could narrow the owners of an event (only one occurrence
+                # per UID is kept in the map), and it would bypass the source scan.
+                next_event, _, _, wide_complete = await self._async_find_next_event(
+                    now, LOOKAHEAD_WINDOWS_HOURS[1:]
+                )
+                # A search with a failing or missing source is not reusable: the
+                # source may hold an earlier event once it is back.
+                complete = complete and wide_complete
+                if wide_complete:
+                    wide_result = (next_event,)
+
+        if generation != self._refresh_generation:
+            _LOGGER.debug(
+                "Calendar Merge (%s): discarding the result of an outdated refresh",
+                self._attr_name,
+            )
+            return
+
+        self._event = next_event
+        self._publish_source_map(ticket, source_map, fetch_stats)
+        if wide_result is not None:
+            (self._wide_event,) = wide_result
+            self._wide_checked_at = now
+        elif not complete:
+            # A source failed or was missing: an earlier long-window result may be
+            # outdated once it is back, so do not reuse it. Only reached by the
+            # newest refresh, so an outdated refresh cannot drop a newer result.
+            self._wide_checked_at = None
+
+    def _wide_cache_valid(self, now: datetime, short_end: datetime) -> bool:
+        """
+        Return True if the cached result of the long windows can be reused.
+
+        Only called after a complete short-window fetch found no upcoming event. A
+        cached event that already lies in the short window was therefore not found
+        by that fresh fetch (deleted or moved), so the cache is not valid any more.
+        """
+        if self._wide_checked_at is None:
+            return False
+        if now - self._wide_checked_at >= timedelta(hours=WIDE_LOOKAHEAD_REFRESH_HOURS):
+            return False
+        if self._wide_event is None:
+            return True
+        return _to_datetime(self._wide_event.start) >= short_end
+
+    def _invalidate_wide_cache(self) -> None:
+        """
+        Forget the cached long-window result after a write through this entity.
+
+        Also discards refreshes still running, as they may have read the source
+        calendars before the write.
+        """
+        self._wide_checked_at = None
+        self._refresh_generation += 1
+
+    async def _async_find_next_event(
+        self,
+        now: datetime,
+        windows_hours: tuple[int, ...],
+    ) -> tuple[
+        CalendarEvent | None, dict[str, list[str]], dict[str, int | str], bool
+    ]:
+        """
+        Search the windows in order and return the first upcoming event.
+
+        Returns (event or None, source_map, fetch_stats, complete) of the last fetched
+        window; complete is False if any source failed or was missing in any window.
+        """
+        source_map: dict[str, list[str]] = {}
+        fetch_stats: dict[str, int | str] = {}
+        complete = True
+        for hours in windows_hours:
+            events, source_map, fetch_stats = await self._fetch_and_merge(
+                now, now + timedelta(hours=hours)
+            )
+            complete = complete and all(
+                isinstance(value, int) for value in fetch_stats.values()
+            )
+            for ev in sorted(events, key=lambda e: _to_datetime(e.start)):
+                if _to_datetime(ev.end) > now:
+                    return ev, source_map, fetch_stats, complete
+        return None, source_map, fetch_stats, complete
 
     # ------------------------------------------------------------------
     # Write interface
@@ -358,9 +502,15 @@ class MergedCalendarEntity(CalendarEntity):
             kwargs.get("summary", "<no title>"),
             self._default_calendar,
         )
-        await entity.async_create_event(**kwargs)
+        try:
+            await entity.async_create_event(**kwargs)
+        finally:
+            self._invalidate_wide_cache()
         await self._async_refresh_default_calendar_after_create(entity)
-        await self.async_update()
+        # A poll during the source refresh above may have cached a result read
+        # before the source exposed the new event; never reuse it here.
+        self._invalidate_wide_cache()
+        await self._async_refresh()
 
         created_event = _calendar_event_from_create_kwargs(kwargs)
         if created_event is not None:
@@ -418,13 +568,15 @@ class MergedCalendarEntity(CalendarEntity):
                 errors.append(f"{entity_id}: {exc}")
                 _LOGGER.exception("Error updating event on %s", entity_id)
 
+        # Also after a partial failure: the sources that succeeded did change.
+        self._invalidate_wide_cache()
         if errors:
             raise HomeAssistantError(
                 "Calendar Merge: the following source calendar(s) failed to update:\n"
                 + "\n".join(f"  • {e}" for e in errors)
             )
 
-        await self.async_update()
+        await self._async_refresh()
 
     async def async_delete_event(
         self,
@@ -462,13 +614,15 @@ class MergedCalendarEntity(CalendarEntity):
                 errors.append(f"{entity_id}: {exc}")
                 _LOGGER.exception("Error deleting event on %s", entity_id)
 
+        # Also after a partial failure: the sources that succeeded did change.
+        self._invalidate_wide_cache()
         if errors:
             raise HomeAssistantError(
                 "Calendar Merge: the following source calendar(s) failed to delete:\n"
                 + "\n".join(f"  • {e}" for e in errors)
             )
 
-        await self.async_update()
+        await self._async_refresh()
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -615,12 +769,13 @@ class MergedCalendarEntity(CalendarEntity):
         self,
         start_date: datetime,
         end_date: datetime,
-    ) -> tuple[list[CalendarEvent], dict[str, list[str]]]:
+    ) -> tuple[list[CalendarEvent], dict[str, list[str]], dict[str, int | str]]:
         """
         Fetch events from all source calendars and apply deduplication.
 
-        Returns (merged_event_list, source_map).
-        source_map maps dedup_key → [source_entity_ids].
+        Returns (merged_event_list, source_map, fetch_stats).
+        source_map maps dedup_key → [source_entity_ids]; fetch_stats maps
+        entity_id → event count or error string. The caller publishes them.
         """
         seen: dict[str, tuple[CalendarEvent, list[str], set[str]]] = {}
         # Track per-source stats for diagnostics
@@ -679,16 +834,13 @@ class MergedCalendarEntity(CalendarEntity):
 
         merged_events.sort(key=lambda e: _to_datetime(e.start))
 
-        # Persist stats so they appear as entity attributes
-        self._fetch_stats = fetch_stats
-
         _LOGGER.debug(
             "Calendar Merge (%s): merged to %d event(s). Per-source: %s",
             self._attr_name,
             len(merged_events),
             fetch_stats,
         )
-        return merged_events, source_map
+        return merged_events, source_map, fetch_stats
 
     def _resolve_entity(self, entity_id: str) -> "CalendarEntity | None":
         """
